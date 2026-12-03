@@ -18,6 +18,8 @@ public enum HealthDataType: String, CaseIterable, Sendable {
     case steps
     case distanceWalkingRunning
     case distanceCycling
+    case distanceSwimming
+    case swimmingStrokeCount
     case flightsClimbed
     case walkingSpeed
     case walkingStepLength
@@ -110,6 +112,7 @@ public enum HealthDataType: String, CaseIterable, Sendable {
     
     // Running Dynamics (iOS 16.0+) — sensor-derived, not computable from distance/steps
     case runningPower
+    case runningSpeed
     case runningVerticalOscillation
     case runningGroundContactTime
 
@@ -143,6 +146,10 @@ public enum HealthDataType: String, CaseIterable, Sendable {
             return HKObjectType.quantityType(forIdentifier: .distanceWalkingRunning)
         case .distanceCycling:
             return HKObjectType.quantityType(forIdentifier: .distanceCycling)
+        case .distanceSwimming:
+            return HKObjectType.quantityType(forIdentifier: .distanceSwimming)
+        case .swimmingStrokeCount:
+            return HKObjectType.quantityType(forIdentifier: .swimmingStrokeCount)
         case .flightsClimbed:
             return HKObjectType.quantityType(forIdentifier: .flightsClimbed)
         case .walkingSpeed:
@@ -317,6 +324,11 @@ public enum HealthDataType: String, CaseIterable, Sendable {
                 return HKObjectType.quantityType(forIdentifier: .runningPower)
             }
             return nil
+        case .runningSpeed:
+            if #available(iOS 16.0, *) {
+                return HKObjectType.quantityType(forIdentifier: .runningSpeed)
+            }
+            return nil
         case .runningVerticalOscillation:
             if #available(iOS 16.0, *) {
                 return HKObjectType.quantityType(forIdentifier: .runningVerticalOscillation)
@@ -381,6 +393,7 @@ extension OpenWearablesHealthSDK {
     /// query sends them with `parentId`, in this round or another one.
     internal func buildCombinedPayload(
         samples: [HKSample],
+        deleted: [[String: Any]] = [],
         knownFoodChildIds: Set<UUID> = [],
         workoutRoutes: [UUID: [CLLocation]] = [:]
     ) -> [String: Any] {
@@ -437,7 +450,8 @@ extension OpenWearablesHealthSDK {
             "data": [
                 "workouts": workouts,
                 "records": records,
-                "sleep": sleep
+                "sleep": sleep,
+                "deleted": deleted
             ]
         ]
         // Backend already reads these (`body.get`); without them the batch is treated as
@@ -549,7 +563,8 @@ extension OpenWearablesHealthSDK {
              HKObjectType.quantityType(forIdentifier: .restingHeartRate):
             return .count().unitDivided(by: .minute())
         case HKObjectType.quantityType(forIdentifier: .distanceWalkingRunning),
-             HKObjectType.quantityType(forIdentifier: .distanceCycling):
+             HKObjectType.quantityType(forIdentifier: .distanceCycling),
+             HKObjectType.quantityType(forIdentifier: .distanceSwimming):
             return .meter()
         case HKObjectType.quantityType(forIdentifier: .bodyMass),
              HKObjectType.quantityType(forIdentifier: .height):
@@ -573,6 +588,9 @@ extension OpenWearablesHealthSDK {
                 }
                 if qt == HKObjectType.quantityType(forIdentifier: .runningPower) {
                     return .watt()
+                }
+                if qt == HKObjectType.quantityType(forIdentifier: .runningSpeed) {
+                    return .meter().unitDivided(by: .second())
                 }
                 if qt == HKObjectType.quantityType(forIdentifier: .runningVerticalOscillation) {
                     return .meterUnit(with: .centi)
@@ -628,8 +646,11 @@ extension OpenWearablesHealthSDK {
              HKObjectType.quantityType(forIdentifier: .dietaryEnergyConsumed):
             return (.kilocalorie(), "Cal")
         case HKObjectType.quantityType(forIdentifier: .distanceWalkingRunning),
-             HKObjectType.quantityType(forIdentifier: .distanceCycling):
+             HKObjectType.quantityType(forIdentifier: .distanceCycling),
+             HKObjectType.quantityType(forIdentifier: .distanceSwimming):
             return (.meter(), "m")
+        case HKObjectType.quantityType(forIdentifier: .swimmingStrokeCount):
+            return (.count(), "count")
         case HKObjectType.quantityType(forIdentifier: .walkingSpeed):
             return (.meter().unitDivided(by: .second()), "m/s")
         case HKObjectType.quantityType(forIdentifier: .walkingStepLength):
@@ -685,6 +706,9 @@ extension OpenWearablesHealthSDK {
                 }
                 if qt == HKObjectType.quantityType(forIdentifier: .runningPower) {
                     return (.watt(), "W")
+                }
+                if qt == HKObjectType.quantityType(forIdentifier: .runningSpeed) {
+                    return (.meter().unitDivided(by: .second()), "m/s")
                 }
                 if qt == HKObjectType.quantityType(forIdentifier: .runningVerticalOscillation) {
                     return (.meterUnit(with: .centi), "cm")
@@ -1276,6 +1300,10 @@ internal enum SyncTrigger: String {
     case unlock
     /// Sync resumed after the network came back.
     case network
+    /// `syncNow()` called by the app.
+    case syncNow = "sync_now"
+    /// A type was resumed or resynced with `resumeTypes()` / `resyncTypes()`.
+    case typeControl = "type_control"
 }
 
 /// Sync attribution sent as headers on an upload. Captured when the batch is built,

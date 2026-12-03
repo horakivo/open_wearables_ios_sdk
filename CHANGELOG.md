@@ -1,12 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.20.0
+
+Fork release rebased onto upstream `master` (upstream 0.16.0 plus its unreleased changes). The fork's own changes are unchanged; the round pipeline now also looks up food parents and workout routes before a round's payload is built.
+
+* **Pausing `workoutRoute` or `food`**: workouts are sent without routes while `workoutRoute` is paused, and dietary samples are no longer held back for a paused `food` query.
+* **Sync trigger values of the fork**: `syncNow()` reports `sync_now` and a sync started by `resumeTypes()` / `resyncTypes()` reports `type_control` in `X-Open-Wearables-Sync-Trigger`.
+
+From upstream:
 
 * **Sync attribution headers**: every `/sync` upload now carries `X-Open-Wearables-App-State` (`foreground` / `background`, read from `UIApplication` when the batch is built) and `X-Open-Wearables-Sync-Trigger` (what started the run: `healthkit_observer`, `bg_app_refresh`, `bg_processing`, `start`, `restore`, `resume`, `reset`, `foreground`, `unlock`, `network`). A 401 retry repeats the values of the attempt it replays. Open Wearables logs them as `app_state` and `sync_trigger` from the-momentum/open-wearables#1980; older servers ignore them.
 * **Percentages on a 0-100 scale**: every value sent with unit `"%"` is now on a 0-100 scale, the same as the Android SDK. `HKUnit.percent()` returns a 0-1 fraction, and until now only `oxygenSaturation` was scaled, so the payload was inconsistent: SpO2 went out as `97`, but `bodyFatPercentage` as `0.304`, both labelled `"%"`. `walkingAsymmetryPercentage`, `walkingDoubleSupportPercentage` and the workout `weatherHumidity` statistic were also sent as fractions.
 
   > [!WARNING]
-  > **Requires Open Wearables 0.11.0 or later** (the-momentum/open-wearables#1986). Upgrade the Open Wearables backend **before** releasing an app built with this SDK version.
+  > The LLIF backend stores the value as sent: body fat synced by SDK 0.19.1 and older is stored as a 0-1 fraction, from this version on as 0-100. The Best Life app reads a body fat value under 1 as a fraction, so both display correctly; other readers of the stored values see the two scales.
+  >
+  > Upstream note: **Requires Open Wearables 0.11.0 or later** (the-momentum/open-wearables#1986). Upgrade the Open Wearables backend **before** releasing an app built with this SDK version.
   >
   > Open Wearables 0.10.0 and older multiply Apple body fat and walking percentages by 100 again, so body fat `30.4` is stored as `3040`. Data stored that way is not corrected by a later backend upgrade.
   >
@@ -15,6 +24,43 @@
 * **Apple sleeping wrist temperature** (#67): `appleSleepingWristTemperature` (iOS 16+) is now authorized and synced as a quantity sample in `degC`, so the overnight wrist-temperature record Apple Watch stores in the Health app reaches the backend instead of being invisible to the SDK. Only `bodyTemperature` (manual thermometer entries) existed in `HealthDataType` before, while the bedtime reading has its own HealthKit identifier. Because that identifier is iOS 16+ only, both temperature identifiers share a single unit path (`_isTemperatureQuantityType`) rather than living in the `case` lists of the unit switches. On iOS 15 the new case resolves to `nil` from `toHKSampleType()`, so authorization and sync skip it. Requires Open Wearables 0.11.0 or later (the-momentum/open-wearables#1971), which stores these samples as `skin_temperature`. Older versions accept them but store them as `body_temperature`, next to thermometer readings.
 * **Device fields for third-party writes** (#71): records written to HealthKit by another app (e.g. Oura) no longer report the iPhone that relayed them. `deviceModel` now comes from the writer's `HKDevice.model` and is `null` when the writer attaches no device, and `deviceType` is no longer inferred from the relaying iPhone's `productType`. Apple's own sources (`com.apple.health.*`) still report `productType`. `deviceId` stays `null`, as HealthKit exposes no stable device identifier. Use with an Open Wearables release that includes the-momentum/open-wearables#1882. Older versions accept the upload, but a writer whose source was stored before Open Wearables 0.10.0 and has not synced since (no `source_app_id` yet) gets a second data source without a model, and its history stays on the old one. On 0.9.x and older this happens for every third-party writer. Open Wearables with #1882 drops the relaying iPhone's code at ingest, so older SDK versions keep working with it.
 * **Workout routes**: new opt-in `HealthDataType.workoutRoute`. When it is requested together with `.workout`, each synced workout carries its `HKWorkoutRoute` GPS track in `workouts[].route` (`timestamp`, `latitude`, `longitude`, `altitudeM`, `horizontalAccuracyM`, `verticalAccuracyM`, `speedMps`, `courseDeg`) instead of `null`. Locations CoreLocation marks invalid (negative horizontal accuracy) are dropped; invalid altitude, speed or course are sent as `null`. While routes are tracked a round carries at most 5 workouts, so a full export doesn't pack 150+ routes (tens of MB) into one upload. Routes are read per round with a 10 s budget (less in the background); a workout whose route is missing, fails or is not read in time is sent with `route: null` and its route is not re-sent later. The type is authorized but never queried as records of its own. Apps that do not request it see no change and no new permission row. Requires Open Wearables 0.11.0 or later with `INGEST_WORKOUT_SAMPLES=true`, which stores the route as `latitude`, `longitude` and `elevation` time series. Older versions, or the flag off, accept the upload and drop the route.
+
+## 0.19.1
+
+* **`getSyncStatus()["syncState"]`**: `"running"` while a sync runs, otherwise `"idle"`. Same field as the Android SDK, which also reports `"scheduled"` and `"unknown"` for its WorkManager job; iOS has no job queue, so it never does.
+
+## 0.19.0
+
+* **Per-type pause / resume / resync**: `pauseTypes(types:)`, `resumeTypes(types:)`, `getPausedTypes()` and `resyncTypes(types:completion:)` (plus an `async` form) take `HealthDataType` raw values.
+  - A paused type is skipped by every sync, including the initial export, and loses its observer and background delivery; its anchor is kept, so resume continues from it and picks up changes and deletions made meanwhile. A type without an anchor (paused before its first export finished) has its history read again on resume. Aliases pause together (`restingEnergy`/`basalEnergy`, `bloodOxygen`/`oxygenSaturation`); `bloodPressure` stands for its systolic and diastolic types.
+  - The paused list is stored per user in the config suite, independent of the authorized types; it survives `resetAnchors()` and is cleared by `signOut()`.
+  - `resyncTypes` drops the type's anchor and session progress, so the next sync reads its history again (bounded by `syncDaysBack`) as part of a `live` session, or inside the initial export when that export already finished the type. Paused, unknown and untracked types are ignored; before the initial export is done, types it has not finished are left to it. `resetAnchors()` cancels pending resyncs.
+  - `getSyncStatus()` gains `pausedTypes` and `resyncingTypes`.
+  - A sync run already in flight stops reading a type paused or resynced under it, drops it from the round it is about to upload (only a batch already on the wire can still carry it) and never saves that type's progress or anchor. A resume or resync during a run starts another sync once it ends.
+* **`resetAnchors()` clears every type's anchor**, not only the currently tracked ones.
+
+## 0.18.0
+
+* **Breaking: `configure(endpoints:)` replaces `configure(host:tokenRefreshURL:)`**: the host app passes the exact sync, logs and (optional) token-refresh and disconnect URLs; `{user_id}` is the only substitution and the SDK adds no path of its own. Without `tokenRefresh` the SDK does not refresh tokens (API-key sign-in); without `disconnect` sign-out skips the server call. `configure` throws when an endpoint is not an absolute `http(s)` URL. The endpoints are persisted for background syncs; until the app calls `configure` once after upgrading, background syncs are skipped.
+
+## 0.17.1
+
+* **`syncNow(completion:)` restored**: upstream removed it in 0.14.0; the fork keeps it because the React Native wrapper and the host app use it to sync and refresh data when the app opens. It runs an incremental sync and returns immediately when a sync is already running.
+
+## 0.17.0
+
+Fork release on top of upstream 0.15.0. Published as the `OLHealthKitSDK` pod (module `OpenWearablesHealthSDK`).
+
+* **Gzip request compression**: sync uploads are gzip-compressed (`Content-Encoding: gzip`), including the 401 retry.
+* **Pipelined sync rounds**: the next round is read from HealthKit, serialized and compressed while the current one uploads. Durable progress is still committed only after a 2xx. Foreground rounds carry up to 8000 records (background rounds keep the 100-record chunk).
+* **Sync timing logs**: per-round fetch / map / prep / send timings and total sync duration.
+* **Full-export start log is fire-and-forget**: the round loop no longer waits for `/logs` (up to the 120s request timeout, which could burn a background window). The backend does not need the start event before the first `/sync` batch.
+* **Server sync generation**: the `sync_generation` echoed on `/sync` responses is tracked per user; a change (server-side data reset) clears anchors and the session and restarts as a full export.
+* **Workout sample types**: new `HealthDataType` cases `distanceSwimming`, `swimmingStrokeCount` and `runningSpeed` (iOS 16+). They sync as plain samples under their HealthKit identifiers with units `m`, `count`, `m/s`; on systems that predate an identifier the type resolves to `nil` and is skipped. Together with the running/cycling power, cadence and speed types from 0.15.0, the server binds these samples to the workout they fall in by time window + source and sums them on read, so the workout's own `distance` / `activeEnergyBurned` / `swimmingStrokeCount` statistics are no longer authoritative there (they are still sent).
+* **Deletion propagation**: samples deleted from HealthKit are now reported to the server. The anchored queries used for incremental sync already receive `HKDeletedObject` tombstones; they were previously discarded. The sync payload's `data` object has a new `deleted` array of `{id, type}` entries (`id` = the deleted sample's UUID, `type` = the HK type identifier of the query that reported it). **Server contract**: for each tombstone, delete the stored record whose id equals `id` and any records whose `parentId` equals `id`. Matches the Android SDK 0.12.0 payload change.
+  - Deletion-only pages now advance and persist the anchor correctly (previously a page containing only deletions was treated as "no data" and the tombstones were lost).
+  - Page-termination check now counts samples + deletions, matching what the query `limit` actually bounds.
+* **Full-export anchor baseline moved to export start**: the incremental anchor for each type is now captured *before* its first export page instead of at type completion. Anything written or deleted while a (possibly multi-hour) initial export runs is replayed by the first incremental sync — previously the completion-time baseline silently skipped mid-export writes and permanently lost tombstones for samples deleted during the export (including ones the export had already uploaded). Overlap re-delivery is absorbed by server upsert-by-id.
 
 ## 0.16.0
 

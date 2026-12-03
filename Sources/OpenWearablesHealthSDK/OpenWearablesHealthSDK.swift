@@ -42,7 +42,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// Shared singleton instance.
     public static let shared = OpenWearablesHealthSDK()
     
-    internal static let sdkVersion = "0.16.0"
+    internal static let sdkVersion = "0.20.0"
     
     // MARK: - Public Callbacks
     
@@ -57,7 +57,38 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     public var onAuthError: ((Int, String) -> Void)?
 
     // MARK: - Configuration State
-    internal var host: String?
+    internal var endpoints: Endpoints?
+
+    /// Where the SDK sends each request, as given to `configure(endpoints:)`.
+    /// Every URL is absolute and used as is, except that `{user_id}` is replaced
+    /// with the signed-in user's id. `tokenRefresh` and `disconnect` are
+    /// optional: without them the SDK does not refresh tokens (sign in with an
+    /// API key) and sign-out skips the server-side disconnect.
+    public struct Endpoints: Codable, Equatable {
+        public let sync: String
+        public let logs: String
+        public let tokenRefresh: String?
+        public let disconnect: String?
+
+        public init(sync: String, logs: String, tokenRefresh: String? = nil, disconnect: String? = nil) {
+            self.sync = sync
+            self.logs = logs
+            self.tokenRefresh = tokenRefresh
+            self.disconnect = disconnect
+        }
+    }
+
+    public enum ConfigurationError: Error, LocalizedError {
+        /// The endpoint named `name` is not an absolute `http(s)` URL.
+        case invalidURL(name: String, value: String)
+
+        public var errorDescription: String? {
+            switch self {
+            case let .invalidURL(name, value):
+                return "Open Wearables \(name) endpoint is not an absolute http(s) URL: \(value)"
+            }
+        }
+    }
     
     // MARK: - User State (loaded from Keychain)
     internal var userId: String? { OpenWearablesHealthSdkKeychain.getUserId() }
@@ -158,7 +189,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     internal var foregroundSession: URLSession!
     internal var trackedTypes: [HKSampleType] = []
     internal var backgroundChunkSize: Int = 100
-    internal var recordsPerChunk: Int = 2000
+    internal var recordsPerChunk: Int = 8000
     
     // Debouncing
     private var pendingSyncWorkItem: DispatchWorkItem?
@@ -168,7 +199,24 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     // Sync flags
     internal var isInitialSyncInProgress = false
     private var isSyncing: Bool = false
+    // Set when an upload response reports a changed server sync generation; the
+    // aborted sync re-drives itself as a full export once it unwinds.
+    internal var serverGenerationResetPending = false
     private let syncLock = NSLock()
+    /// Set when a type is resumed or resynced while a run owns the slot: that run has
+    /// already dropped or never had the type, so another run follows once it unwinds.
+    /// Guarded by `syncLock`.
+    private var typeChangeSyncPending = false
+    
+    /// Serializes every read-modify-write of the sync state file and the per-type
+    /// invalidation below. Recursive because `loadSyncState()` may clear the session.
+    internal let typeStateLock = NSRecursiveLock()
+    /// Bumped by each pause, resync and anchor reset. A run snapshots it at start.
+    internal var typeEpoch = 0
+    /// HealthKit identifier -> epoch at which it was last paused or resynced.
+    internal var typeInvalidatedAt: [String: Int] = [:]
+    /// Epoch of the last `resetAllAnchors()`, which invalidates every type.
+    internal var allTypesInvalidatedAt = 0
     internal var fullSyncStartTime: Date?
     
     /// Identifies a single sync run. A cancelled run is never "un-cancelled": the next
@@ -261,8 +309,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         return base ?? FileManager.default.temporaryDirectory
     }
 
-    // Observer queries
+    // Observer queries. Mutated from the caller's queue (the React Native wrapper calls
+    // in from its module queue, not main), so every access holds the lock.
     internal var activeObserverQueries: [HKObserverQuery] = []
+    internal let observerQueriesLock = NSRecursiveLock()
 
     // Background session
     internal let bgSessionId = "com.openwearables.healthsdk.upload.session"
@@ -280,36 +330,29 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
 
     // MARK: - API Endpoints
     
-    internal var apiBaseUrl: String? {
-        guard let host = host ?? OpenWearablesHealthSdkKeychain.getHost() else { return nil }
-        let h = host.hasSuffix("/") ? String(host.dropLast()) : host
-        return "\(h)/api/v1"
+    /// Endpoints from `configure(endpoints:)`, in memory or persisted for a
+    /// background relaunch that runs before `configure`.
+    internal var configuredEndpoints: Endpoints? {
+        endpoints ?? OpenWearablesHealthSdkKeychain.getEndpoints()
     }
-    
+
+    internal static func resolve(_ template: String?, userId: String) -> URL? {
+        guard let template = template else { return nil }
+        return absoluteHTTPURL(from: template.replacingOccurrences(of: "{user_id}", with: userId))
+    }
+
     internal var syncEndpoint: URL? {
         guard let userId = userId else { return nil }
-        guard let base = apiBaseUrl else { return nil }
-        return URL(string: "\(base)/sdk/users/\(userId)/sync")
+        return Self.resolve(configuredEndpoints?.sync, userId: userId)
     }
 
-    /// Connection resource deleted on sign out. Unlike `syncEndpoint` and
-    /// `logsEndpoint` this one is not under `/sdk`.
     internal var disconnectEndpoint: URL? {
         guard let userId = userId else { return nil }
-        guard let base = apiBaseUrl else { return nil }
-        return URL(string: "\(base)/users/\(userId)/connections/apple")
+        return Self.resolve(configuredEndpoints?.disconnect, userId: userId)
     }
 
-    /// Token-refresh URL. An absolute `tokenRefreshURL` from `configure` wins;
-    /// otherwise `{host}/api/v1/token/refresh`. A stored override that is not a
-    /// valid `http(s)` URL is treated as missing rather than falling back to the
-    /// sync host (that would silently refresh against the wrong server).
     internal var tokenRefreshEndpoint: URL? {
-        if let custom = OpenWearablesHealthSdkKeychain.getCustomRefreshUrl(), !custom.isEmpty {
-            return Self.absoluteHTTPURL(from: custom)
-        }
-        guard let base = apiBaseUrl else { return nil }
-        return URL(string: "\(base)/token/refresh")
+        configuredEndpoints?.tokenRefresh.flatMap(Self.absoluteHTTPURL(from:))
     }
 
     internal static func absoluteHTTPURL(from string: String) -> URL? {
@@ -328,8 +371,6 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     private override init() {
         super.init()
-        // Fresh BGTask processes never see `configure` before the first refresh.
-        self.host = OpenWearablesHealthSdkKeychain.getHost()
         
         let bgCfg = URLSessionConfiguration.background(withIdentifier: bgSessionId)
         bgCfg.isDiscretionary = false
@@ -371,34 +412,39 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // MARK: - Public API: Configure
     
-    /// Initialize the SDK with the backend host URL.
-    /// This also restores previously tracked types and auto-resumes sync if it was active.
+    /// Initialize the SDK with the exact URLs it talks to; the SDK appends no
+    /// path of its own. This also restores previously tracked types and
+    /// auto-resumes sync if it was active.
     ///
-    /// - Parameters:
-    ///   - host: Base host for the data-sync API (`{host}/api/v1/...`).
-    ///   - tokenRefreshURL: Optional absolute URL used to refresh the access
-    ///     token (`POST {"refresh_token"}` → `{"access_token","refresh_token"}`).
-    ///     When omitted or empty, the SDK uses `{host}/api/v1/token/refresh`
-    ///     and clears any previously stored override. Pass this on every
-    ///     `configure` call when the auth/mint server is not the sync host —
-    ///     the value is persisted so a background `BGTask` in a fresh process
-    ///     can refresh before `configure` runs again.
-    public func configure(host: String, tokenRefreshURL: String? = nil) {
+    /// The endpoints are persisted so a background sync in a fresh process
+    /// uses them before `configure` runs again.
+    ///
+    /// - Throws: `ConfigurationError.invalidURL` when an endpoint is not an
+    ///   absolute `http(s)` URL; the previous configuration stays in place.
+    public func configure(endpoints: Endpoints) throws {
+        let named: [(String, String?)] = [
+            ("sync", endpoints.sync),
+            ("logs", endpoints.logs),
+            ("tokenRefresh", endpoints.tokenRefresh),
+            ("disconnect", endpoints.disconnect),
+        ]
+        for case let (name, template?) in named where Self.resolve(template, userId: "user") == nil {
+            throw ConfigurationError.invalidURL(name: name, value: template)
+        }
+
         OpenWearablesHealthSdkKeychain.clearKeychainIfReinstalled()
-        
-        self.host = host
-        OpenWearablesHealthSdkKeychain.saveHost(host)
-        OpenWearablesHealthSdkKeychain.saveCustomRefreshUrl(tokenRefreshURL)
-        
+
+        self.endpoints = endpoints
+        OpenWearablesHealthSdkKeychain.saveEndpoints(endpoints)
+
+        logMessage("Configured: sync=\(endpoints.sync), logs=\(endpoints.logs)")
+        restoreAfterConfigure()
+    }
+
+    private func restoreAfterConfigure() {
         if let storedTypes = OpenWearablesHealthSdkKeychain.getTrackedTypes() {
             self.trackedTypes = mapTypesFromStrings(storedTypes)
             logMessage("Restored \(trackedTypes.count) tracked types")
-        }
-        
-        if let tokenRefreshURL = OpenWearablesHealthSdkKeychain.getCustomRefreshUrl() {
-            logMessage("Configured: host=\(host), tokenRefreshURL=\(tokenRefreshURL)")
-        } else {
-            logMessage("Configured: host=\(host)")
         }
         
         if OpenWearablesHealthSdkKeychain.isSyncActive() && OpenWearablesHealthSdkKeychain.hasSession() && !trackedTypes.isEmpty {
@@ -499,6 +545,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         resetAllAnchors()
         clearSyncSession()
         clearOutbox()
+        // Keyed by user id, so before `clearAll` removes it.
+        OpenWearablesHealthSdkKeychain.savePausedTypes([], userKey: userKey())
         OpenWearablesHealthSdkKeychain.clearAll()
         
         logMessage("Sign out complete - all sync state reset")
@@ -623,6 +671,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         OpenWearablesHealthSdkKeychain.setSyncActive(false)
     }
     
+    /// Trigger an immediate incremental sync. Returns right away when a sync is
+    /// already running. Kept in this fork: upstream removed it, but the React Native
+    /// wrapper and host app use it to refresh data when the app opens.
+    public func syncNow(completion: @escaping () -> Void) {
+        syncAll(fullExport: false, trigger: .syncNow, completion: completion)
+    }
+    
     /// Whether sync is currently active.
     public var isSyncActive: Bool {
         return OpenWearablesHealthSdkKeychain.isSyncActive()
@@ -647,8 +702,11 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     /// Reset all sync anchors - forces full re-export on next sync.
     public func resetAnchors() {
+        // One lock, so no run commit lands between clearing the anchors and the session.
+        typeStateLock.lock()
         resetAllAnchors()
         clearSyncSession()
+        typeStateLock.unlock()
         clearOutbox()
         logMessage("Anchors reset - will perform full sync on next sync")
         
@@ -660,6 +718,95 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
     }
     
+    // MARK: - Public API: Per-type control
+    
+    /// Stops syncing the given types and keeps what the server already has. Takes the
+    /// `HealthDataType` raw values (e.g. "heartRate", "sleep"); unknown ids are stored
+    /// anyway, so a type can be paused before it is authorized. Never prompts for
+    /// HealthKit permission.
+    ///
+    /// The paused list is kept per user until `signOut()`. It is independent of the
+    /// types passed to `requestAuthorization` and survives `resetAnchors()`. Each
+    /// paused type keeps its anchor, so `resumeTypes` continues where it stopped.
+    /// Aliases pause together: `restingEnergy` and `basalEnergy` are one HealthKit
+    /// type, as are `bloodOxygen` and `oxygenSaturation`; `bloodPressure` stands for
+    /// its systolic and diastolic types.
+    ///
+    /// A sync run in flight stops reading the types and does not save their progress.
+    /// A batch it is already uploading may still carry them.
+    public func pauseTypes(types: [String]) {
+        let ids = Self.uniqueTypeIds(types)
+        guard !ids.isEmpty else { return }
+        let key = userKey()
+        let current = OpenWearablesHealthSdkKeychain.getPausedTypes(userKey: key)
+        OpenWearablesHealthSdkKeychain.savePausedTypes(current + ids.filter { !current.contains($0) }, userKey: key)
+        
+        let sampleTypes = ids.flatMap { Self.sampleTypes(forTypeId: $0) }
+        invalidateTypesInFlight(Set(sampleTypes.map { $0.identifier }))
+        
+        if OpenWearablesHealthSdkKeychain.isSyncActive() {
+            stopObservers(for: sampleTypes)
+        }
+        logMessage("Paused types: \(ids.joined(separator: ", "))")
+    }
+    
+    /// Syncs the given types again and starts a sync. Each type continues from the
+    /// anchor it kept while paused, so changes made meanwhile (deletions included)
+    /// arrive. A type without an anchor - paused before its first export finished -
+    /// has its history read again, the same as `resyncTypes`.
+    public func resumeTypes(types: [String]) {
+        let ids = Self.uniqueTypeIds(types)
+        guard !ids.isEmpty else { return }
+        let key = userKey()
+        let remaining = OpenWearablesHealthSdkKeychain.getPausedTypes(userKey: key).filter { !ids.contains($0) }
+        OpenWearablesHealthSdkKeychain.savePausedTypes(remaining, userKey: key)
+        
+        let resyncing = markResyncForTypesWithoutAnchor(typeIds: ids)
+        logMessage("Resumed types: \(ids.joined(separator: ", "))"
+            + (resyncing.isEmpty ? "" : " (no anchor, reading history again: \(resyncing.joined(separator: ", ")))"))
+        
+        if OpenWearablesHealthSdkKeychain.isSyncActive() {
+            // A type still paused under an alias stays without an observer.
+            let stillPaused = pausedHKIdentifiers()
+            let queryable = Set(getQueryableTypes().map { $0.identifier })
+            let resumed = ids.flatMap { Self.sampleTypes(forTypeId: $0) }
+                .filter { queryable.contains($0.identifier) && !stillPaused.contains($0.identifier) }
+            startObservers(for: resumed)
+        }
+        requestSyncAfterTypeChange()
+    }
+    
+    /// The paused types, exactly as passed to `pauseTypes`. Cheap enough to poll.
+    public func getPausedTypes() -> [String] {
+        OpenWearablesHealthSdkKeychain.getPausedTypes(userKey: userKey())
+    }
+    
+    /// Reads the whole history of the given types again (bounded by `syncDaysBack`)
+    /// and uploads it; the server upserts by record id, so nothing duplicates.
+    /// `completion` runs once the resync is scheduled and a sync was started, not when
+    /// it finishes - `getSyncStatus()["resyncingTypes"]` lists the types until they
+    /// are done.
+    ///
+    /// Ignores paused, unknown and untracked types. Before the initial export has
+    /// finished, a type that export has not completed yet is left to it.
+    public func resyncTypes(types: [String], completion: (() -> Void)? = nil) {
+        let scheduled = scheduleResync(typeIds: types)
+        if scheduled.isEmpty {
+            logMessage("Resync: nothing to schedule for \(types.joined(separator: ", "))")
+        } else {
+            logMessage("Resync scheduled: \(scheduled.joined(separator: ", "))")
+            requestSyncAfterTypeChange()
+        }
+        completion?()
+    }
+    
+    /// Async form of `resyncTypes(types:completion:)`.
+    public func resyncTypes(types: [String]) async {
+        await withCheckedContinuation { continuation in
+            resyncTypes(types: types) { continuation.resume() }
+        }
+    }
+    
     /// Get stored credentials.
     public func getStoredCredentials() -> [String: Any?] {
         return [
@@ -667,8 +814,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             "accessToken": OpenWearablesHealthSdkKeychain.getAccessToken(),
             "refreshToken": OpenWearablesHealthSdkKeychain.getRefreshToken(),
             "apiKey": OpenWearablesHealthSdkKeychain.getApiKey(),
-            "host": OpenWearablesHealthSdkKeychain.getHost(),
-            "tokenRefreshURL": OpenWearablesHealthSdkKeychain.getCustomRefreshUrl(),
+            "syncURL": configuredEndpoints?.sync,
+            "logsURL": configuredEndpoints?.logs,
+            "tokenRefreshURL": configuredEndpoints?.tokenRefresh,
+            "disconnectURL": configuredEndpoints?.disconnect,
             "isSyncActive": OpenWearablesHealthSdkKeychain.isSyncActive()
         ]
     }
@@ -805,6 +954,11 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             completion()
             return
         }
+        // After the slot is claimed and before the paused list or any cursor is read. A
+        // pause or resync that lands later is caught by the run's checks (see
+        // `isTypeInvalidated`) and, because the slot is taken, queues a follow-up run; one
+        // that landed earlier is already part of this snapshot.
+        let typeEpoch = currentTypeEpoch()
         
         guard HKHealthStore.isHealthDataAvailable() else {
             logMessage("HealthKit not available")
@@ -820,9 +974,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return
         }
         
-        let queryableTypes = getQueryableTypes()
+        // Paused types are filtered here, not in `getQueryableTypes`, which also feeds
+        // authorization. The first export skips them too and may finish without them;
+        // resuming such a type then reads its history (it has no anchor).
+        let paused = pausedHKIdentifiers()
+        let queryableTypes = getQueryableTypes().filter { !paused.contains($0.identifier) }
         guard !queryableTypes.isEmpty else {
-            logMessage("No queryable types")
+            logMessage(paused.isEmpty ? "No queryable types" : "No queryable types (all paused)")
             finishSync(generation: generation)
             completion()
             return
@@ -874,7 +1032,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 endpoint: endpoint,
                 isBackground: isBackground,
                 trigger: trigger,
-                generation: generation
+                generation: generation,
+                typeEpoch: typeEpoch
             ) { [weak self] allTypesCompleted in
                 guard let self = self else { return }
                 
@@ -897,8 +1056,20 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 } else {
                     self.logMessage("Sync incomplete - will resume remaining types later")
                 }
+                let totalSeconds = Date().timeIntervalSince(syncStartTime)
+                self.logMessage(String(format: "Sync finished in %.1fs (allTypesCompleted: %@)", totalSeconds, String(allTypesCompleted)))
                 self.fullSyncStartTime = nil
                 self.finishSync(generation: generation)
+
+                // Server-side data reset detected mid-run: cursors and session are
+                // already cleared (applyServerSyncGeneration), re-drive once as a
+                // full export now that the sync slot has been released.
+                if self.serverGenerationResetPending {
+                    self.serverGenerationResetPending = false
+                    self.logMessage("Restarting as full export (server data reset)")
+                    self.syncAll(fullExport: true, trigger: .reset) { }
+                }
+
                 completion()
             }
         }
@@ -914,12 +1085,12 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                     typeCounts[type.identifier] = state.typeProgress[type.identifier]?.sentCount ?? 0
                 }
             }
-            sendSyncStartLog(types: queryableTypes, typeCounts: typeCounts, startDate: startDate, endDate: endDate) {
-                startRoundRobin()
-            }
-        } else {
-            startRoundRobin()
+            // Fire-and-forget: don't block the first round on telemetry. The request can
+            // take up to the session's 120s timeout, which would burn a background window
+            // without uploading, and the backend does not need it before the first batch.
+            sendSyncStartLog(types: queryableTypes, typeCounts: typeCounts, startDate: startDate, endDate: endDate) { }
         }
+        startRoundRobin()
     }
     
     // MARK: - Round-Robin Sync Orchestration
@@ -927,18 +1098,28 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     private class RoundRobinState {
         var olderThanCursors: [String: Date] = [:]
         var anchorCursors: [String: HKQueryAnchor] = [:]
+        /// Full export only: per-type anchor captured BEFORE the type's first page.
+        /// Persisted as the pending anchor each round and saved durably at type
+        /// completion, so the first incremental sync replays everything written or
+        /// deleted while the (possibly multi-hour) export ran.
+        var capturedAnchorData: [String: Data] = [:]
         var completedTypes: Set<String> = []
+        var round = 0
+        var totalItemsSent = 0
         /// Sync run this state belongs to, so late callbacks can tell whether they are stale.
         let generation: Int
         /// Whether the caller already knows it runs in the background (BG tasks do).
         let declaredBackground: Bool
         /// What started this run; sent with every upload.
         let trigger: SyncTrigger
+        /// `typeEpoch` at run start; types invalidated after it are dropped from the run.
+        let typeEpoch: Int
 
-        init(generation: Int, declaredBackground: Bool, trigger: SyncTrigger) {
+        init(generation: Int, declaredBackground: Bool, trigger: SyncTrigger, typeEpoch: Int) {
             self.generation = generation
             self.declaredBackground = declaredBackground
             self.trigger = trigger
+            self.typeEpoch = typeEpoch
         }
     }
     
@@ -960,9 +1141,12 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         isBackground: Bool,
         trigger: SyncTrigger,
         generation: Int,
+        typeEpoch: Int,
         completion: @escaping (Bool) -> Void
     ) {
-        let rrState = RoundRobinState(generation: generation, declaredBackground: isBackground, trigger: trigger)
+        let rrState = RoundRobinState(
+            generation: generation, declaredBackground: isBackground, trigger: trigger, typeEpoch: typeEpoch
+        )
         
         let resumeInfo = getResumeCursors()
         rrState.completedTypes = resumeInfo.completedTypes
@@ -973,7 +1157,11 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
         }
         
-        if !fullExport {
+        if fullExport {
+            // Resumed exports restore their pre-captured baselines (persisted as the
+            // pending anchor data) so they are not re-captured mid-export.
+            rrState.capturedAnchorData = resumeInfo.anchorDataCursors
+        } else {
             let fullDone = defaults.bool(forKey: fullDoneKey())
             for type in types where !rrState.completedTypes.contains(type.identifier) && rrState.anchorCursors[type.identifier] == nil {
                 if let anchor = loadAnchor(for: type) {
@@ -985,191 +1173,382 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
         }
         
-        processNextRound(
+        pipelineRounds(
             types: types, fullExport: fullExport, endpoint: endpoint,
-            rrState: rrState, completion: completion
+            rrState: rrState, current: nil, completion: completion
         )
     }
     
     // MARK: - Round result for accumulating fetched data
     
-    private struct TypeRoundResult {
+    internal struct TypeRoundResult {
         let type: HKSampleType
         let samples: [HKSample]
+        /// Deletion tombstones ({id, type}) reported by the anchored query.
+        let deleted: [[String: Any]]
         let count: Int
         let nextOlderThan: Date?
         let newAnchor: HKQueryAnchor?
         let anchorData: Data?
         let isDone: Bool
+        /// HealthKit returned an error (other than locked data) and the type was skipped
+        /// for this run. Its position is still saved, but a pending resync is not
+        /// considered finished: the history after that position has not been read yet.
+        var failed: Bool = false
     }
     
-    // MARK: - Round-Robin with combined payloads
-    
-    private func processNextRound(
-        types: [HKSampleType], fullExport: Bool, endpoint: URL,
+    // MARK: - Round-Robin with combined payloads, pipelined read + upload
+
+    /// One fetched, serialized, compressed round awaiting upload/commit.
+    /// Session-local cursors and completions in `RoundRobinState` already
+    /// reflect it, so the next round can be prefetched while this one uploads;
+    /// durable progress is written only in `commitRound` after the upload
+    /// succeeds.
+    internal struct PendingRound {
+        let withData: [TypeRoundResult]
+        let emptyDone: [TypeRoundResult]
+        let itemCount: Int
+        let prepared: PreparedUpload?
+        let roundIndex: Int
+        let fetchMs: Int
+        let mapMs: Int
+        /// Looked up for the round's samples; kept so the payload can be rebuilt as it was.
+        var knownFoodChildIds: Set<UUID> = []
+        var workoutRoutes: [UUID: [CLLocation]] = [:]
+    }
+
+    /// Returns the round without the types paused or resynced since `typeEpoch`, with
+    /// its payload rebuilt from what is left (no payload when nothing is), or the round
+    /// itself when nothing changed. Nil only when the rebuilt payload cannot be prepared.
+    internal func excludingInvalidatedTypes(_ round: PendingRound, typeEpoch: Int) -> PendingRound? {
+        let kept = round.withData.filter { !isTypeInvalidated($0.type.identifier, since: typeEpoch) }
+        guard kept.count != round.withData.count else { return round }
+
+        let dropped = round.withData.filter { isTypeInvalidated($0.type.identifier, since: typeEpoch) }
+        logMessage("Dropping \(dropped.map { shortTypeName($0.type.identifier) }.joined(separator: ", ")) from round \(round.roundIndex) (paused or resynced)")
+
+        let samples = kept.flatMap { $0.samples }
+        let deleted = kept.flatMap { $0.deleted }
+        var prepared: PreparedUpload? = nil
+        if !samples.isEmpty || !deleted.isEmpty {
+            let payload = buildCombinedPayload(
+                samples: samples, deleted: deleted,
+                knownFoodChildIds: round.knownFoodChildIds, workoutRoutes: round.workoutRoutes
+            )
+            guard let upload = prepareUpload(payload: payload) else {
+                return nil
+            }
+            prepared = upload
+        }
+        return PendingRound(
+            withData: kept,
+            emptyDone: round.emptyDone,
+            itemCount: samples.count + deleted.count,
+            prepared: prepared,
+            roundIndex: round.roundIndex,
+            fetchMs: round.fetchMs,
+            mapMs: round.mapMs,
+            knownFoodChildIds: round.knownFoodChildIds,
+            workoutRoutes: round.workoutRoutes
+        )
+    }
+
+    /// Fetches one round from HealthKit and advances session-local cursors.
+    /// Calls back with (true, nil) when every type is already complete.
+    private func fetchRound(
+        types: [HKSampleType], fullExport: Bool,
         rrState: RoundRobinState,
-        completion: @escaping (Bool) -> Void
+        completion: @escaping (Bool, PendingRound?) -> Void
     ) {
         if isSyncCancelled(generation: rrState.generation) {
             logMessage("Sync cancelled - stopping round-robin")
-            completion(false)
+            completion(false, nil)
             return
         }
-        
-        let incompleteTypes = types.filter { !rrState.completedTypes.contains($0.identifier) }
+
+        // A type paused or resynced mid-run is not read again by this run; the run that
+        // follows picks up a resync.
+        let incompleteTypes = types.filter {
+            !rrState.completedTypes.contains($0.identifier)
+                && !isTypeInvalidated($0.identifier, since: rrState.typeEpoch)
+        }
         if incompleteTypes.isEmpty {
-            completion(true)
+            completion(true, nil)
             return
         }
-        
+
         let chunkLimit = currentChunkLimit(declaredBackground: rrState.declaredBackground)
         let perTypeLimit = max(1, chunkLimit / incompleteTypes.count)
-        
-        // Phase 1: Fetch one chunk from each type (no network yet)
+
+        rrState.round += 1
+        let roundIndex = rrState.round
+        let fetchStart = Date()
+
         fetchTypesInRound(
             types: incompleteTypes, index: 0, fullExport: fullExport,
             chunkLimit: perTypeLimit, rrState: rrState, accumulated: []
         ) { [weak self] success, results in
-            guard let self = self else { completion(false); return }
-            if !success { completion(false); return }
+            guard let self = self else { completion(false, nil); return }
+            if !success { completion(false, nil); return }
             if self.isSyncCancelled(generation: rrState.generation) {
-                completion(false)
+                completion(false, nil)
                 return
             }
-            
-            // Update cursors for types that aren't done
-            for result in results where !result.isDone {
-                if fullExport {
+
+            let fetchMs = Int(Date().timeIntervalSince(fetchStart) * 1000)
+
+            // Session-local advancement only, so the next prefetch continues
+            // past this round even before its upload is confirmed. If the
+            // upload fails, this state is discarded and the resumed sync
+            // refetches from durable progress.
+            for result in results {
+                if result.isDone {
+                    rrState.completedTypes.insert(result.type.identifier)
+                } else if fullExport {
                     rrState.olderThanCursors[result.type.identifier] = result.nextOlderThan
                 } else if let anchor = result.newAnchor {
                     rrState.anchorCursors[result.type.identifier] = anchor
                 }
             }
-            
-            // Mark empty/done types (no data to send) as complete immediately
-            let emptyDone = results.filter { $0.samples.isEmpty && $0.isDone }
-            for result in emptyDone {
-                if !fullExport {
-                    self.updateTypeProgress(typeIdentifier: result.type.identifier, sentInChunk: 0, isComplete: true, anchorData: result.anchorData)
-                }
-                rrState.completedTypes.insert(result.type.identifier)
-                if fullExport { self.fireTypeCompletedLog(result.type.identifier) }
-            }
-            
-            // Phase 2: Build combined payload from all types that returned data
-            let withData = results.filter { !$0.samples.isEmpty }
+
+            let withData = results.filter { !$0.samples.isEmpty || !$0.deleted.isEmpty }
             let allSamples = withData.flatMap { $0.samples }
-            
-            let doneTypesForAnchorCapture = results.filter { $0.isDone }.map { $0.type }
-            
-            if allSamples.isEmpty {
-                if fullExport && !doneTypesForAnchorCapture.isEmpty {
-                    self.captureAnchorsForDoneTypes(types: doneTypesForAnchorCapture, index: 0, rrState: rrState) { captureOk in
-                        guard captureOk else { completion(false); return }
-                        self.processNextRound(
-                            types: types, fullExport: fullExport, endpoint: endpoint,
-                            rrState: rrState, completion: completion
-                        )
-                    }
-                } else {
-                    self.processNextRound(
-                        types: types, fullExport: fullExport, endpoint: endpoint,
-                        rrState: rrState, completion: completion
-                    )
-                }
-                return
-            }
-            
-            guard let freshCredential = self.authCredential else {
-                self.logMessage("No auth credential available for upload")
-                completion(false)
-                return
-            }
-            
-            // When the app runs in the background it lives on a ~30s task assertion.
-            // Don't start an upload that almost certainly cannot finish before
-            // expiration. The margin is deliberately small (a chunk upload takes
-            // ~1-3s) to use as much of the background window as possible: cursors
-            // and anchors only advance on a server 2xx, so even if the very last
-            // upload gets cut by expiration the batch is simply re-sent (and
-            // deduplicated server-side) when the sync resumes.
-            if let remaining = self.backgroundTimeRemainingIfInBackground(), remaining < 5 {
-                self.logMessage("Background time low (\(Int(remaining))s left) - pausing sync before next upload")
-                completion(false)
-                return
-            }
-            
+            let allDeleted = withData.flatMap { $0.deleted }
+
+            // What the payload needs beyond the samples: the food parents of loose dietary
+            // samples and the routes of the round's workouts. Both return at once when
+            // there is nothing to look up.
             self.fetchFoodChildIds(forLooseDietaryIn: allSamples) { [weak self] knownFoodChildIds in
-                guard let self = self else { completion(false); return }
+                guard let self = self else { completion(false, nil); return }
                 if self.isSyncCancelled(generation: rrState.generation) {
-                    completion(false)
+                    completion(false, nil)
                     return
                 }
 
                 self.fetchWorkoutRoutes(for: allSamples) { [weak self] workoutRoutes in
-                    guard let self = self else { completion(false); return }
+                    guard let self = self else { completion(false, nil); return }
                     if self.isSyncCancelled(generation: rrState.generation) {
-                        completion(false)
+                        completion(false, nil)
                         return
                     }
 
-                    let payload = self.buildCombinedPayload(
-                        samples: allSamples, knownFoodChildIds: knownFoodChildIds, workoutRoutes: workoutRoutes
-                    )
-                    // The actual app state, not `declaredBackground`: observer and resume
-                    // syncs are declared foreground but usually run while suspended.
-                    let syncContext = SyncRequestContext(
-                        inBackground: self.backgroundTimeRemainingIfInBackground() != nil,
-                        trigger: rrState.trigger
-                    )
-
-                    self.uploadCombinedPayload(
-                        payload: payload, endpoint: endpoint, credential: freshCredential,
-                        generation: rrState.generation, syncContext: syncContext
-                    ) { [weak self] sendSuccess in
-                        guard let self = self else { completion(false); return }
-                        if !sendSuccess { completion(false); return }
-                        if self.isSyncCancelled(generation: rrState.generation) {
-                            completion(false)
+                    // Serialize and compress here too, so the round's whole CPU cost
+                    // rides along with the prefetch, hidden under the previous upload.
+                    var prepared: PreparedUpload? = nil
+                    var mapMs = 0
+                    if !allSamples.isEmpty || !allDeleted.isEmpty {
+                        let mapStart = Date()
+                        let payload = self.buildCombinedPayload(
+                            samples: allSamples, deleted: allDeleted,
+                            knownFoodChildIds: knownFoodChildIds, workoutRoutes: workoutRoutes
+                        )
+                        mapMs = Int(Date().timeIntervalSince(mapStart) * 1000)
+                        guard let upload = self.prepareUpload(payload: payload) else {
+                            completion(false, nil)
                             return
                         }
-
-                        // Phase 3: Update progress for all types that had data
-                        for result in withData {
-                            if fullExport {
-                                self.updateTypeProgress(
-                                    typeIdentifier: result.type.identifier, sentInChunk: result.count,
-                                    isComplete: false, anchorData: nil, olderThan: result.nextOlderThan
-                                )
-                            } else {
-                                self.updateTypeProgress(
-                                    typeIdentifier: result.type.identifier, sentInChunk: result.count,
-                                    isComplete: result.isDone, anchorData: result.anchorData
-                                )
-                                if result.isDone {
-                                    rrState.completedTypes.insert(result.type.identifier)
-                                }
-                            }
-                        }
-
-                        // Phase 4: For full export, capture anchors for done types
-                        let fullExportDone = withData.filter { $0.isDone }.map { $0.type } + doneTypesForAnchorCapture.filter { t in !withData.contains(where: { $0.type == t }) }
-                        if fullExport && !fullExportDone.isEmpty {
-                            self.captureAnchorsForDoneTypes(types: fullExportDone, index: 0, rrState: rrState) { captureOk in
-                                guard captureOk else { completion(false); return }
-                                self.processNextRound(
-                                    types: types, fullExport: fullExport, endpoint: endpoint,
-                                    rrState: rrState, completion: completion
-                                )
-                            }
-                        } else {
-                            self.processNextRound(
-                                types: types, fullExport: fullExport, endpoint: endpoint,
-                                rrState: rrState, completion: completion
-                            )
-                        }
+                        prepared = upload
                     }
+
+                    let round = PendingRound(
+                        withData: withData,
+                        emptyDone: results.filter { $0.samples.isEmpty && $0.deleted.isEmpty && $0.isDone },
+                        itemCount: allSamples.count + allDeleted.count,
+                        prepared: prepared,
+                        roundIndex: roundIndex,
+                        fetchMs: fetchMs,
+                        mapMs: mapMs,
+                        knownFoodChildIds: knownFoodChildIds,
+                        workoutRoutes: workoutRoutes
+                    )
+                    completion(true, round)
                 }
+            }
+        }
+    }
+
+    /// Durably records a round's progress. Called only after the round's
+    /// upload succeeded (or immediately for rounds that carried no data).
+    /// Calls back with false when a full-export type finished without a
+    /// captured baseline anchor.
+    private func commitRound(
+        _ round: PendingRound, fullExport: Bool, rrState: RoundRobinState,
+        completion: @escaping (Bool) -> Void
+    ) {
+        var missingBaseline = false
+
+        // Without a baseline anchor a full-export type must NOT be marked complete:
+        // the next incremental sync would run an anchored query from nil and re-crawl
+        // the whole history oldest-first. Pause the sync instead - on resume the type
+        // re-sends its last chunk (deduplicated server-side) and retries the capture.
+        func isCurrent(_ result: TypeRoundResult) -> Bool {
+            !isTypeInvalidated(result.type.identifier, since: rrState.typeEpoch)
+        }
+
+        func completesType(_ result: TypeRoundResult) -> Bool {
+            guard result.isDone else { return false }
+            guard fullExport else { return true }
+            if rrState.capturedAnchorData[result.type.identifier] != nil { return true }
+            logMessage("  \(shortTypeName(result.type.identifier)): no baseline anchor - leaving type incomplete, pausing sync")
+            missingBaseline = true
+            return false
+        }
+
+        for result in round.emptyDone where isCurrent(result) {
+            let isComplete = completesType(result)
+            let saved = updateTypeProgress(
+                typeIdentifier: result.type.identifier, sentInChunk: 0, isComplete: isComplete,
+                anchorData: fullExport ? rrState.capturedAnchorData[result.type.identifier] : result.anchorData,
+                runEpoch: rrState.typeEpoch,
+                settlesResync: !result.failed
+            )
+            if fullExport && isComplete && saved { fireTypeCompletedLog(result.type.identifier) }
+        }
+
+        for result in round.withData where isCurrent(result) {
+            let isComplete = completesType(result)
+            if fullExport {
+                // The anchor persisted here is the baseline captured BEFORE the type's
+                // first page — never one captured at completion, which would baseline
+                // past everything written or deleted while the export ran.
+                let saved = updateTypeProgress(
+                    typeIdentifier: result.type.identifier, sentInChunk: result.count,
+                    isComplete: isComplete,
+                    anchorData: rrState.capturedAnchorData[result.type.identifier],
+                    olderThan: result.nextOlderThan,
+                    runEpoch: rrState.typeEpoch
+                )
+                if isComplete && saved { fireTypeCompletedLog(result.type.identifier) }
+            } else {
+                updateTypeProgress(
+                    typeIdentifier: result.type.identifier, sentInChunk: result.count,
+                    isComplete: isComplete, anchorData: result.anchorData,
+                    runEpoch: rrState.typeEpoch
+                )
+            }
+        }
+
+        completion(!missingBaseline)
+    }
+
+    /// Pipelined round loop: uploads `current` while prefetching the next
+    /// round from HealthKit, then commits `current` once its upload succeeds.
+    private func pipelineRounds(
+        types: [HKSampleType], fullExport: Bool, endpoint: URL,
+        rrState: RoundRobinState,
+        current: PendingRound?,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard let current = current else {
+            // Nothing in hand (first round): fetch, then continue.
+            fetchRound(types: types, fullExport: fullExport, rrState: rrState) { [weak self] success, round in
+                guard let self = self else { completion(false); return }
+                if !success { completion(false); return }
+                guard let round = round else { completion(true); return }
+                self.pipelineRounds(
+                    types: types, fullExport: fullExport, endpoint: endpoint,
+                    rrState: rrState, current: round, completion: completion
+                )
+            }
+            return
+        }
+
+        // The round was fetched (often prefetched under the previous upload) before a
+        // pause could land. Once `pauseTypes` returns the app may delete that type on the
+        // server, so a chunk sent now would bring it back.
+        guard let current = excludingInvalidatedTypes(current, typeEpoch: rrState.typeEpoch) else {
+            completion(false)
+            return
+        }
+
+        // Rounds without data have no upload to overlap: commit and move on.
+        guard let prepared = current.prepared else {
+            commitRound(current, fullExport: fullExport, rrState: rrState) { [weak self] commitOk in
+                guard let self = self else { completion(false); return }
+                guard commitOk else { completion(false); return }
+                self.pipelineRounds(
+                    types: types, fullExport: fullExport, endpoint: endpoint,
+                    rrState: rrState, current: nil, completion: completion
+                )
+            }
+            return
+        }
+
+        guard let freshCredential = authCredential else {
+            logMessage("No auth credential available for upload")
+            completion(false)
+            return
+        }
+
+        // When the app runs in the background it lives on a ~30s task assertion.
+        // Don't start an upload that almost certainly cannot finish before
+        // expiration. The margin is deliberately small (a chunk upload takes
+        // ~1-3s) to use as much of the background window as possible: cursors
+        // and anchors only advance on a server 2xx, so even if the very last
+        // upload gets cut by expiration the batch is simply re-sent (and
+        // deduplicated server-side) when the sync resumes.
+        if let remaining = backgroundTimeRemainingIfInBackground(), remaining < 5 {
+            logMessage("Background time low (\(Int(remaining))s left) - pausing sync before next upload")
+            completion(false)
+            return
+        }
+
+        // Per-type counts are known from the fetch — no payload re-parse.
+        let breakdown = current.withData
+            .sorted { $0.count > $1.count }
+            .map { "\(shortTypeName($0.type.identifier)): \($0.count)" }
+            .joined(separator: ", ")
+        logMessage("Sending \(prepared.body.count / 1024) KB, \(current.itemCount) items (\(breakdown))")
+
+        let sendStart = Date()
+
+        let group = DispatchGroup()
+        var uploadOK = false
+        var prefetchOK = false
+        var nextRound: PendingRound?
+
+        group.enter()
+        // The actual app state, not `declaredBackground`: observer and resume
+        // syncs are declared foreground but usually run while suspended.
+        let syncContext = SyncRequestContext(
+            inBackground: backgroundTimeRemainingIfInBackground() != nil,
+            trigger: rrState.trigger
+        )
+        sendPreparedUpload(
+            prepared, endpoint: endpoint, credential: freshCredential,
+            generation: rrState.generation, syncContext: syncContext
+        ) { sendSuccess in
+            uploadOK = sendSuccess
+            group.leave()
+        }
+
+        group.enter()
+        fetchRound(types: types, fullExport: fullExport, rrState: rrState) { success, round in
+            prefetchOK = success
+            nextRound = round
+            group.leave()
+        }
+
+        group.notify(queue: .global(qos: .utility)) { [weak self] in
+            guard let self = self else { completion(false); return }
+            if !uploadOK { completion(false); return }
+            if self.isSyncCancelled(generation: rrState.generation) {
+                completion(false)
+                return
+            }
+
+            let sendMs = Int(Date().timeIntervalSince(sendStart) * 1000)
+            rrState.totalItemsSent += current.itemCount
+            self.logMessage("Round \(current.roundIndex) timing: fetch \(current.fetchMs)ms, map \(current.mapMs)ms, prep \(prepared.encodeMs + prepared.gzipMs)ms, send \(sendMs)ms (\(current.itemCount) items, \(current.withData.count) types, total \(rrState.totalItemsSent))")
+
+            self.commitRound(current, fullExport: fullExport, rrState: rrState) { commitOk in
+                guard commitOk else { completion(false); return }
+                if !prefetchOK { completion(false); return }
+                guard let next = nextRound else { completion(true); return }
+                self.pipelineRounds(
+                    types: types, fullExport: fullExport, endpoint: endpoint,
+                    rrState: rrState, current: next, completion: completion
+                )
             }
         }
     }
@@ -1187,8 +1566,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         completion: @escaping (Set<UUID>) -> Void
     ) {
         // Without the food type tracked, nothing else would ever send these samples.
+        // The same holds while food is paused: the food query does not run.
         guard let foodType = HKObjectType.correlationType(forIdentifier: .food),
-              trackedTypes.contains(where: { $0.identifier == foodType.identifier }) else {
+              trackedTypes.contains(where: { $0.identifier == foodType.identifier }),
+              !pausedHKIdentifiers().contains(foodType.identifier) else {
             completion([])
             return
         }
@@ -1242,9 +1623,12 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// round at a few MB even for long hikes.
     internal static let workoutsPerRoundWithRoutes = 5
 
+    /// Whether routes are read for the workouts being synced: the route type is tracked
+    /// and not paused.
     internal var tracksWorkoutRoutes: Bool {
         let routeIdentifier = HKSeriesType.workoutRoute().identifier
         return trackedTypes.contains { $0.identifier == routeIdentifier }
+            && !pausedHKIdentifiers().contains(routeIdentifier)
     }
 
     /// Chunk limit for one type in a round: the shared per-type limit, lowered for
@@ -1272,7 +1656,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return
         }
 
-        // In the background leave room for the upload (it needs >= 5 s, see processNextRound).
+        // In the background leave room for the upload (it needs >= 5 s, see pipelineRounds).
         var budget = Self.workoutRouteFetchBudget
         if let remaining = backgroundTimeRemainingIfInBackground() {
             budget = max(1, min(budget, remaining - 8))
@@ -1382,31 +1766,52 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         if fullExport {
             let cursor = rrState.olderThanCursors[type.identifier]
-            fetchOneChunkNewestFirst(type: type, olderThan: cursor, chunkLimit: typeLimit, generation: rrState.generation) {
-                [weak self] success, samples, nextOlderThan, isDone in
+            let fetchPage: () -> Void = { [weak self] in
                 guard let self = self else { completion(false, accumulated); return }
-                if !success { completion(false, accumulated); return }
-                
-                let result = TypeRoundResult(
-                    type: type, samples: samples, count: samples.count,
-                    nextOlderThan: nextOlderThan, newAnchor: nil, anchorData: nil, isDone: isDone
-                )
-                self.fetchTypesInRound(
-                    types: types, index: index + 1, fullExport: fullExport,
-                    chunkLimit: chunkLimit, rrState: rrState,
-                    accumulated: accumulated + [result], completion: completion
-                )
+                self.fetchOneChunkNewestFirst(type: type, olderThan: cursor, chunkLimit: typeLimit, generation: rrState.generation) {
+                    [weak self] success, samples, nextOlderThan, isDone in
+                    guard let self = self else { completion(false, accumulated); return }
+                    if !success { completion(false, accumulated); return }
+
+                    let result = TypeRoundResult(
+                        type: type, samples: samples, deleted: [], count: samples.count,
+                        nextOlderThan: nextOlderThan, newAnchor: nil, anchorData: nil, isDone: isDone
+                    )
+                    self.fetchTypesInRound(
+                        types: types, index: index + 1, fullExport: fullExport,
+                        chunkLimit: chunkLimit, rrState: rrState,
+                        accumulated: accumulated + [result], completion: completion
+                    )
+                }
+            }
+
+            if rrState.capturedAnchorData[type.identifier] == nil {
+                // Capture the incremental baseline BEFORE the export reads this type.
+                // A baseline captured at completion would skip everything written or
+                // deleted while the export ran — including tombstones for samples the
+                // export itself already uploaded. Retried next round if it fails.
+                captureCurrentAnchor(for: type) { [weak self] anchor in
+                    guard self != nil else { completion(false, accumulated); return }
+                    if let anchor = anchor,
+                       let data = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) {
+                        rrState.capturedAnchorData[type.identifier] = data
+                    }
+                    fetchPage()
+                }
+            } else {
+                fetchPage()
             }
         } else {
             let anchor = rrState.anchorCursors[type.identifier]
             fetchOneChunkIncremental(type: type, anchor: anchor, chunkLimit: typeLimit, generation: rrState.generation) {
-                [weak self] success, samples, newAnchor, anchorData, isDone in
+                [weak self] success, samples, deleted, newAnchor, anchorData, isDone, failed in
                 guard let self = self else { completion(false, accumulated); return }
                 if !success { completion(false, accumulated); return }
                 
                 let result = TypeRoundResult(
-                    type: type, samples: samples, count: samples.count,
-                    nextOlderThan: nil, newAnchor: newAnchor, anchorData: anchorData, isDone: isDone
+                    type: type, samples: samples, deleted: deleted, count: samples.count + deleted.count,
+                    nextOlderThan: nil, newAnchor: newAnchor, anchorData: anchorData, isDone: isDone,
+                    failed: failed
                 )
                 self.fetchTypesInRound(
                     types: types, index: index + 1, fullExport: fullExport,
@@ -1414,44 +1819,6 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                     accumulated: accumulated + [result], completion: completion
                 )
             }
-        }
-    }
-    
-    // MARK: - Capture anchors for completed full-export types
-    
-    private func captureAnchorsForDoneTypes(
-        types: [HKSampleType], index: Int, rrState: RoundRobinState,
-        completion: @escaping (Bool) -> Void
-    ) {
-        guard index < types.count else {
-            completion(true)
-            return
-        }
-        
-        let type = types[index]
-        captureCurrentAnchor(for: type) { [weak self] anchor in
-            guard let self = self else { completion(false); return }
-            if self.isSyncCancelled(generation: rrState.generation) {
-                completion(false)
-                return
-            }
-            
-            // Without a valid anchor the type must NOT be marked complete: the next
-            // incremental sync would run an anchored query from nil and re-crawl the
-            // whole history oldest-first. Pause the sync instead - on resume the type
-            // re-sends its last chunk (deduplicated server-side) and retries capture.
-            guard let anchor = anchor,
-                  let anchorData = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) else {
-                self.logMessage("  \(self.shortTypeName(type.identifier)): anchor capture failed - leaving type incomplete, pausing sync")
-                completion(false)
-                return
-            }
-            
-            self.updateTypeProgress(typeIdentifier: type.identifier, sentInChunk: 0, isComplete: true, anchorData: anchorData)
-            rrState.completedTypes.insert(type.identifier)
-            self.fireTypeCompletedLog(type.identifier)
-            self.logMessage("  \(self.shortTypeName(type.identifier)): complete (anchor captured)")
-            self.captureAnchorsForDoneTypes(types: types, index: index + 1, rrState: rrState, completion: completion)
         }
     }
     
@@ -1511,9 +1878,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     private func fetchOneChunkIncremental(
         type: HKSampleType, anchor: HKQueryAnchor?, chunkLimit: Int, generation: Int,
-        completion: @escaping (_ success: Bool, _ samples: [HKSample], _ newAnchor: HKQueryAnchor?, _ anchorData: Data?, _ isDone: Bool) -> Void
+        completion: @escaping (_ success: Bool, _ samples: [HKSample], _ deleted: [[String: Any]], _ newAnchor: HKQueryAnchor?, _ anchorData: Data?, _ isDone: Bool, _ failed: Bool) -> Void
     ) {
-        if isSyncCancelled(generation: generation) { completion(false, [], nil, nil, false); return }
+        if isSyncCancelled(generation: generation) { completion(false, [], [], nil, nil, false, false); return }
         
         let syncPredicate: NSPredicate? = {
             guard let start = syncStartDate() else { return nil }
@@ -1523,24 +1890,25 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         let query = HKAnchoredObjectQuery(type: type, predicate: syncPredicate, anchor: anchor, limit: chunkLimit) {
             [weak self] _, samplesOrNil, deletedObjects, newAnchor, error in
             autoreleasepool {
-                guard let self = self else { completion(false, [], nil, nil, false); return }
+                guard let self = self else { completion(false, [], [], nil, nil, false, false); return }
                 
-                if self.isSyncCancelled(generation: generation) { completion(false, [], nil, nil, false); return }
+                if self.isSyncCancelled(generation: generation) { completion(false, [], [], nil, nil, false, false); return }
                 
                 if let error = error {
                     if self.isProtectedDataError(error) {
                         self.logMessage("\(self.shortTypeName(type.identifier)): protected data inaccessible - pausing sync")
                         self.pendingSyncAfterUnlock = true
-                        completion(false, [], nil, nil, false)
+                        completion(false, [], [], nil, nil, false, false)
                         return
                     }
-                    self.logMessage("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - skipping")
-                    completion(true, [], nil, nil, true)
+                    self.logDiagnostic("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - skipping until the next sync")
+                    completion(true, [], [], nil, nil, true, true)
                     return
                 }
                 
                 let samples = samplesOrNil ?? []
-                let deletedCount = deletedObjects?.count ?? 0
+                let deleted = self.mapDeletedObjects(deletedObjects, type: type)
+                let deletedCount = deleted.count
                 
                 var anchorData: Data? = nil
                 if let newAnchor = newAnchor {
@@ -1549,7 +1917,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 
                 if samples.isEmpty && deletedCount == 0 {
                     self.logMessage("  \(self.shortTypeName(type.identifier)): complete")
-                    completion(true, [], newAnchor, anchorData, true)
+                    completion(true, [], [], newAnchor, anchorData, true, false)
                     return
                 }
                 
@@ -1558,11 +1926,19 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 // for the remaining (unfetched) data was never advanced.
                 let isLastChunk = (samples.count + deletedCount) < chunkLimit
                 self.logMessage("  \(self.shortTypeName(type.identifier)): \(samples.count) samples" + (deletedCount > 0 ? ", \(deletedCount) deleted" : ""))
-                completion(true, samples, newAnchor, anchorData, isLastChunk)
+                completion(true, samples, deleted, newAnchor, anchorData, isLastChunk, false)
             }
         }
         
         healthStore.execute(query)
+    }
+
+    /// Maps HealthKit deletion tombstones to payload entries. The server deletes the
+    /// stored record with this id and any records whose parentId equals it.
+    internal func mapDeletedObjects(_ deletedObjects: [HKDeletedObject]?, type: HKSampleType) -> [[String: Any]] {
+        return (deletedObjects ?? []).map {
+            ["id": $0.uuid.uuidString, "type": type.identifier]
+        }
     }
     
     // MARK: - Anchor Capture (for incremental sync after full export)
@@ -1651,11 +2027,42 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// must not clear it, otherwise it would let a third run start on top of a live one.
     internal func finishSync(generation: Int) {
         syncLock.lock()
-        defer { syncLock.unlock() }
-        guard generation == syncGeneration else { return }
+        guard generation == syncGeneration else {
+            syncLock.unlock()
+            return
+        }
         isSyncing = false
         isInitialSyncInProgress = false
         cancelRequestedAt = nil
+        let rerun = typeChangeSyncPending
+        typeChangeSyncPending = false
+        syncLock.unlock()
+        
+        if rerun && OpenWearablesHealthSdkKeychain.isSyncActive() {
+            logMessage("Starting sync for types resumed or resynced during the last run")
+            DispatchQueue.main.async { [weak self] in
+                // Background sync may have been stopped in the meantime.
+                guard OpenWearablesHealthSdkKeychain.isSyncActive() else { return }
+                self?.syncAll(fullExport: false, trigger: .typeControl) { }
+            }
+        }
+    }
+    
+    /// Starts a sync after a resume or resync, or - when a run owns the slot - has it
+    /// start once that run unwinds. Check-and-set under `syncLock` so the request
+    /// cannot fall between the run releasing the slot and reading the flag. Only while
+    /// background sync is on, like `resetAnchors()`; otherwise the next start picks the
+    /// change up.
+    internal func requestSyncAfterTypeChange() {
+        guard OpenWearablesHealthSdkKeychain.isSyncActive(), hasAuth else { return }
+        syncLock.lock()
+        if isSyncing {
+            typeChangeSyncPending = true
+            syncLock.unlock()
+            return
+        }
+        syncLock.unlock()
+        syncAll(fullExport: false, trigger: .typeControl) { }
     }
     
     /// Returns the remaining background execution time when the app is in the
@@ -1924,47 +2331,47 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     }
     
     // MARK: - Payload Logging
-    
-    internal func logPayloadSummary(_ data: Data, label: String) {
-        // Building the summary re-parses the whole payload (~1.3 MB per round), so it
-        // must not run when the log line would be dropped anyway.
-        guard isLoggingEnabled else { return }
-        
-        let sizeKB = Double(data.count) / 1024
-        
-        guard let jsonObject = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
-              let dataDict = jsonObject["data"] as? [String: Any] else {
-            logMessage("\(label): \(String(format: "%.0f", sizeKB)) KB")
-            return
-        }
-        
-        var typeCounts: [String: Int] = [:]
-        
-        if let records = dataDict["records"] as? [[String: Any]] {
-            for record in records {
-                guard let type = record["type"] as? String else { continue }
-                let shortType = type
-                    .replacingOccurrences(of: "HKQuantityTypeIdentifier", with: "")
-                    .replacingOccurrences(of: "HKCategoryTypeIdentifier", with: "")
-                typeCounts[shortType, default: 0] += 1
-            }
-        }
-        if let sleep = dataDict["sleep"] as? [[String: Any]], !sleep.isEmpty {
-            typeCounts["sleep"] = sleep.count
-        }
-        if let workouts = dataDict["workouts"] as? [[String: Any]], !workouts.isEmpty {
-            typeCounts["workouts"] = workouts.count
-        }
-        
-        let totalCount = typeCounts.values.reduce(0, +)
-        let breakdown = typeCounts
-            .sorted { $0.value > $1.value }
-            .map { "\($0.key): \($0.value)" }
-            .joined(separator: ", ")
-        
-        logMessage("\(label) \(String(format: "%.0f", sizeKB)) KB, \(totalCount) items (\(breakdown))")
-    }
-    
+
+    // Unused since pre-serialization: the "Sending" breakdown is now built from
+    // per-type fetch counts in pipelineRounds, which avoids re-parsing the whole
+    // JSON payload (~17ms per round). Kept for debugging arbitrary payload Data.
+    //
+    // internal func logPayloadSummary(_ data: Data, label: String) {
+    //     let sizeKB = Double(data.count) / 1024
+    //
+    //     guard let jsonObject = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+    //           let dataDict = jsonObject["data"] as? [String: Any] else {
+    //         logMessage("\(label): \(String(format: "%.0f", sizeKB)) KB")
+    //         return
+    //     }
+    //
+    //     var typeCounts: [String: Int] = [:]
+    //
+    //     if let records = dataDict["records"] as? [[String: Any]] {
+    //         for record in records {
+    //             guard let type = record["type"] as? String else { continue }
+    //             let shortType = type
+    //                 .replacingOccurrences(of: "HKQuantityTypeIdentifier", with: "")
+    //                 .replacingOccurrences(of: "HKCategoryTypeIdentifier", with: "")
+    //             typeCounts[shortType, default: 0] += 1
+    //         }
+    //     }
+    //     if let sleep = dataDict["sleep"] as? [[String: Any]], !sleep.isEmpty {
+    //         typeCounts["sleep"] = sleep.count
+    //     }
+    //     if let workouts = dataDict["workouts"] as? [[String: Any]], !workouts.isEmpty {
+    //         typeCounts["workouts"] = workouts.count
+    //     }
+    //
+    //     let totalCount = typeCounts.values.reduce(0, +)
+    //     let breakdown = typeCounts
+    //         .sorted { $0.value > $1.value }
+    //         .map { "\($0.key): \($0.value)" }
+    //         .joined(separator: ", ")
+    //
+    //     logMessage("\(label) \(String(format: "%.0f", sizeKB)) KB, \(totalCount) items (\(breakdown))")
+    // }
+
     // MARK: - Network Monitoring
     
     internal func startNetworkMonitoring() {
