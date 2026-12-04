@@ -63,6 +63,20 @@ final class PerTypeControlTests: XCTestCase {
         }
     }
 
+    func testPausingADietaryTypePausesFoodThatWouldCarryIt() {
+        withTypeControlSDK { sdk in
+            let food = HKCorrelationTypeIdentifier.food.rawValue
+            sdk.pauseTypes(types: [HealthDataType.heartRate.rawValue])
+            XCTAssertFalse(sdk.pausedHKIdentifiers().contains(food))
+
+            sdk.pauseTypes(types: [HealthDataType.dietaryWater.rawValue])
+            XCTAssertTrue(sdk.pausedHKIdentifiers().contains(food))
+
+            sdk.resumeTypes(types: [HealthDataType.dietaryWater.rawValue])
+            XCTAssertFalse(sdk.pausedHKIdentifiers().contains(food))
+        }
+    }
+
     func testAliasesShareOneHealthKitType() {
         XCTAssertEqual(
             OpenWearablesHealthSDK.hkIdentifiers(forTypeIds: ["restingEnergy"]),

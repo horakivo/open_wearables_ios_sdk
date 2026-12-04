@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.20.1
+
+* **Pausing a dietary type also pauses `food`**: a food correlation carries dietary samples as its children, so it kept sending a paused type such as `dietaryWater`. The food query now waits while any dietary type is paused and continues from its anchor on resume.
+
 ## 0.20.0
 
 Fork release rebased onto upstream `master` (upstream 0.16.0 plus its unreleased changes). The fork's own changes are unchanged; the round pipeline now also looks up food parents and workout routes before a round's payload is built.

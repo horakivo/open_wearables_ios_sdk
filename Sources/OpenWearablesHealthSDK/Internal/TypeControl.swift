@@ -35,7 +35,13 @@ extension OpenWearablesHealthSDK {
     // MARK: - Paused types
 
     internal func pausedHKIdentifiers() -> Set<String> {
-        Self.hkIdentifiers(forTypeIds: OpenWearablesHealthSdkKeychain.getPausedTypes(userKey: userKey()))
+        var paused = Self.hkIdentifiers(forTypeIds: OpenWearablesHealthSdkKeychain.getPausedTypes(userKey: userKey()))
+        // A food correlation carries dietary samples as its children, so it would send a
+        // paused dietary type anyway. Food waits with it and continues from its anchor.
+        if paused.contains(where: { $0.hasPrefix("HKQuantityTypeIdentifierDietary") }) {
+            paused.insert(HKCorrelationTypeIdentifier.food.rawValue)
+        }
+        return paused
     }
 
     // MARK: - Pending resyncs

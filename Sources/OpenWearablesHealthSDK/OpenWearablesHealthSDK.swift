@@ -42,7 +42,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// Shared singleton instance.
     public static let shared = OpenWearablesHealthSDK()
     
-    internal static let sdkVersion = "0.20.0"
+    internal static let sdkVersion = "0.20.1"
     
     // MARK: - Public Callbacks
     
