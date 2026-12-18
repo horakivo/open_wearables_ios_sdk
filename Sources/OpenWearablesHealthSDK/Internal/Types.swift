@@ -432,7 +432,7 @@ extension OpenWearablesHealthSDK {
                             "startDate": dateFormatter.string(from: s.startDate),
                             "endDate": dateFormatter.string(from: s.endDate),
                             "zoneOffset": _zoneOffsetString(metadata: s.metadata, date: s.startDate),
-                            "source": _mapSource(s.sourceRevision, device: s.device),
+                            "source": _mapSource(s.sourceRevision, device: s.device, metadata: s.metadata),
                             "value": NSNull(),
                             "unit": NSNull(),
                             "parentId": NSNull(),
@@ -883,7 +883,7 @@ extension OpenWearablesHealthSDK {
             "startDate": dateFormatter.string(from: q.startDate),
             "endDate": dateFormatter.string(from: q.endDate),
             "zoneOffset": _zoneOffsetString(metadata: q.metadata, date: q.startDate),
-            "source": _mapSource(q.sourceRevision, device: q.device),
+            "source": _mapSource(q.sourceRevision, device: q.device, metadata: q.metadata),
             "value": value,
             "unit": finalUnit,
             "parentId": parentId,
@@ -898,7 +898,7 @@ extension OpenWearablesHealthSDK {
             "startDate": dateFormatter.string(from: c.startDate),
             "endDate": dateFormatter.string(from: c.endDate),
             "zoneOffset": _zoneOffsetString(metadata: c.metadata, date: c.startDate),
-            "source": _mapSource(c.sourceRevision, device: c.device),
+            "source": _mapSource(c.sourceRevision, device: c.device, metadata: c.metadata),
             "value": c.value,
             "unit": NSNull(),
             "parentId": NSNull(),
@@ -914,7 +914,7 @@ extension OpenWearablesHealthSDK {
             "startDate": dateFormatter.string(from: c.startDate),
             "endDate": dateFormatter.string(from: c.endDate),
             "zoneOffset": _zoneOffsetString(metadata: c.metadata, date: c.startDate),
-            "source": _mapSource(c.sourceRevision, device: c.device),
+            "source": _mapSource(c.sourceRevision, device: c.device, metadata: c.metadata),
             "values": NSNull(),
             "metadata": NSNull()
         ]
@@ -926,7 +926,7 @@ extension OpenWearablesHealthSDK {
         }
 
         var records: [[String: Any]] = []
-        let source = _mapSource(corr.sourceRevision, device: corr.device)
+        let source = _mapSource(corr.sourceRevision, device: corr.device, metadata: corr.metadata)
 
         for sample in corr.objects {
             if let q = sample as? HKQuantitySample {
@@ -959,7 +959,7 @@ extension OpenWearablesHealthSDK {
             "startDate": dateFormatter.string(from: corr.startDate),
             "endDate": dateFormatter.string(from: corr.endDate),
             "zoneOffset": _zoneOffsetString(metadata: corr.metadata, date: corr.startDate),
-            "source": _mapSource(corr.sourceRevision, device: corr.device),
+            "source": _mapSource(corr.sourceRevision, device: corr.device, metadata: corr.metadata),
             "value": 1,
             "unit": NSNull(),
             "parentId": NSNull(),
@@ -986,7 +986,7 @@ extension OpenWearablesHealthSDK {
             "startDate": dateFormatter.string(from: w.startDate),
             "endDate": dateFormatter.string(from: w.endDate),
             "zoneOffset": _zoneOffsetString(metadata: w.metadata, date: w.startDate),
-            "source": _mapSource(w.sourceRevision, device: w.device),
+            "source": _mapSource(w.sourceRevision, device: w.device, metadata: w.metadata),
             "title": NSNull(),
             "notes": NSNull(),
             "values": stats,
@@ -1176,7 +1176,7 @@ extension OpenWearablesHealthSDK {
     // Bundle id prefix of samples written by Apple's own devices (iPhone, Apple Watch)
     private static let appleOwnSourcePrefix = "com.apple.health."
 
-    private func _mapSource(_ sourceRevision: HKSourceRevision, device: HKDevice?) -> [String: Any] {
+    private func _mapSource(_ sourceRevision: HKSourceRevision, device: HKDevice?, metadata: [String: Any]?) -> [String: Any] {
         // productType is the hardware the writer app ran on. It names the producing device only for
         // Apple's own sources; for a third-party writer (e.g. Oura) it is the relaying iPhone, so the
         // model comes from the HKDevice the writer attached, if any.
@@ -1191,7 +1191,8 @@ extension OpenWearablesHealthSDK {
             "deviceManufacturer": (device?.manufacturer) as Any? ?? NSNull(),
             "deviceModel": deviceModel as Any? ?? NSNull(),
             "deviceType": _inferDeviceType(productType: productType, device: device),
-            "recordingMethod": NSNull()
+            // HealthKit marks what a person typed in, in Health or the writer app; the rest it leaves unknown.
+            "recordingMethod": (metadata?[HKMetadataKeyWasUserEntered] as? Bool) == true ? "manual" : NSNull()
         ]
 
         if let hw = device?.hardwareVersion { result["deviceHardwareVersion"] = hw }
